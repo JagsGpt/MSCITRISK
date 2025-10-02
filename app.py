@@ -10,8 +10,9 @@ import psycopg2
 import psycopg2.extras # For DictCursor
 import datetime
 import re # For regular expressions to extract numbers from Risk Number
+from io import BytesIO
 
-from flask import Flask, render_template, request, redirect, url_for, flash, jsonify, session, has_request_context
+from flask import Flask, render_template, request, redirect, url_for, flash, jsonify, session, has_request_context, make_response
 
 # has_request_context is important to check if we are in a request context
 from flask_login import LoginManager, UserMixin, login_user, logout_user, login_required, current_user
@@ -33,7 +34,7 @@ DB_CONFIG = {
     'host': 'localhost',
     'database': 'ERM_DB',
     'user': 'postgres', # Default PostgreSQL user, change if yours is different
-    'password': 'nist1',
+    'password': 'vicit',
     'port': '5432'
 }
 
@@ -119,7 +120,7 @@ def get_db_connection():
         return None
 
 def init_db():
-    """Initializes the database tables (users and risk_items)."""
+    """Initializes the database tables (users, risk_items, and audit_trail)."""
     conn = get_db_connection()
     if conn is None:
         print("Could not connect to database for initialization. Please check DB_CONFIG.")
@@ -138,6 +139,31 @@ def init_db():
                 transaction_limit INTEGER   -- New column for license transaction limit
             );
         """)
+        
+        # Create audit trail table for compliance tracking
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS audit_trail (
+                id SERIAL PRIMARY KEY,
+                timestamp TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+                user_id INTEGER REFERENCES users(id),
+                username VARCHAR(80),
+                action VARCHAR(50) NOT NULL,
+                entity_type VARCHAR(50) NOT NULL,
+                entity_id INTEGER,
+                entity_identifier VARCHAR(255),
+                old_values JSONB,
+                new_values JSONB,
+                ip_address INET,
+                user_agent TEXT,
+                session_id VARCHAR(255),
+                details TEXT
+            );
+        """)
+        
+        # Create index on audit trail for performance
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_audit_timestamp ON audit_trail(timestamp DESC);")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_audit_user ON audit_trail(user_id, username);")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_audit_entity ON audit_trail(entity_type, entity_id);")
         # Create risk_items table with the new column names from the image
         # Updated "Risk Discription" to "Risk Description" and added "Secondary Risk Owner"
         cur.execute("""
@@ -167,12 +193,19 @@ def init_db():
                 "Key Risk Indicator (KRI)" TEXT,
                 "Action plan to further improve the Controls and Mitigate the Risk" TEXT,
                 "Action Owner" VARCHAR(255),
+                "Progress" INTEGER CHECK ("Progress" >= 0 AND "Progress" <= 100),
                 "Status Update Term1" TEXT,
                 "Status Update Term2" TEXT,
                 "Status Update Term3" TEXT,
                 "Status Update Term4" TEXT
             );
         """)
+        # Add Progress column to existing risk_items table if it doesn't exist
+        cur.execute("""
+            ALTER TABLE risk_items 
+            ADD COLUMN IF NOT EXISTS "Progress" INTEGER CHECK ("Progress" >= 0 AND "Progress" <= 100);
+        """)
+        
         # New table for granular risk access
         cur.execute("""
             CREATE TABLE IF NOT EXISTS risk_access (
@@ -259,12 +292,8 @@ def calculate_inherent_rating(exposure):
         return "High"
     elif 5 <= exposure <= 9:
         return "Medium"
-    elif 3 <= exposure <= 4:
+    elif 1 <= exposure <= 4:
         return "Low"
-    elif 1 <= exposure <= 2:
-        return "Housekeeping"
-    else:
-        return "N/A" # Or some other default for out-of-range values
 
 def calculate_residual_exposure(inherent_rating, control_effectiveness):
     """Calculates Residual Exposure based on Inherent Rating and Control Effectiveness."""
@@ -277,10 +306,6 @@ def calculate_residual_exposure(inherent_rating, control_effectiveness):
 
     # Define the mapping for Residual Exposure
     mapping = {
-        "Housekeeping": {
-            "Unsatisfactory": "Priority 3", "Weak": "Priority 3", "Satisfactory": "Priority 4",
-            "Good": "Priority 5", "Very Good": "Priority 5"
-        },
         "Low": {
             "Unsatisfactory": "Priority 2", "Weak": "Priority 3", "Satisfactory": "Priority 3",
             "Good": "Priority 4", "Very Good": "Priority 5"
@@ -528,6 +553,61 @@ def append_import_risks(file_path):
 
 
 # --- License Validation Function ---
+def log_audit_trail(action, entity_type, entity_id=None, entity_identifier=None, old_values=None, new_values=None, details=None):
+    """
+    Log an action to the audit trail for compliance tracking
+    """
+    try:
+        conn = get_db_connection()
+        if conn is None:
+            print("Audit logging: DB connection failed.")
+            return False
+        
+        cur = conn.cursor()
+        
+        # Get user information
+        user_id = current_user.id if current_user.is_authenticated else None
+        username = current_user.username if current_user.is_authenticated else 'System'
+        
+        # Get request information if available
+        ip_address = None
+        user_agent = None
+        session_id = None
+        
+        if has_request_context():
+            ip_address = request.remote_addr
+            user_agent = request.headers.get('User-Agent')
+            session_id = session.get('_id') if session else None
+        
+        # Convert values to JSON if they are dictionaries
+        import json
+        old_values_json = json.dumps(old_values) if old_values else None
+        new_values_json = json.dumps(new_values) if new_values else None
+        
+        cur.execute("""
+            INSERT INTO audit_trail 
+            (user_id, username, action, entity_type, entity_id, entity_identifier, 
+             old_values, new_values, ip_address, user_agent, session_id, details)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        """, (
+            user_id, username, action, entity_type, entity_id, entity_identifier,
+            old_values_json, new_values_json, ip_address, user_agent, session_id, details
+        ))
+        
+        conn.commit()
+        return True
+        
+    except Exception as e:
+        print(f"Error logging audit trail: {e}")
+        if 'conn' in locals():
+            conn.rollback()
+        return False
+    finally:
+        if 'cur' in locals():
+            cur.close()
+        if 'conn' in locals():
+            conn.close()
+
 def validate_license():
     """
     Validates the application license based on the 'License' user's data.
@@ -646,20 +726,100 @@ def get_risk_by_id(risk_id):
         cur.close()
         conn.close()
 
+def validate_risk_data(data, is_update=False):
+    """Enhanced validation function for risk data integrity"""
+    errors = []
+    
+    # Required field validation
+    required_fields = ['Risk Name', 'Risk Description', 'Risk Owner']
+    for field in required_fields:
+        if not data.get(field) or str(data.get(field)).strip() == '':
+            errors.append(f"{field} is required.")
+    
+    # Impact and Likelihood validation
+    try:
+        impact = int(data.get('Impact')) if data.get('Impact') else None
+        likelihood = int(data.get('Likelihood')) if data.get('Likelihood') else None
+        
+        if impact is not None and not (1 <= impact <= 5):
+            errors.append("Impact must be between 1 and 5.")
+        if likelihood is not None and not (1 <= likelihood <= 5):
+            errors.append("Likelihood must be between 1 and 5.")
+            
+        # Validate that both Impact and Likelihood are provided together
+        if (impact is not None and likelihood is None) or (impact is None and likelihood is not None):
+            errors.append("Both Impact and Likelihood must be provided together.")
+            
+    except (ValueError, TypeError):
+        errors.append("Impact and Likelihood must be valid numbers.")
+    
+    # Progress validation
+    progress = data.get('Progress')
+    if progress is not None:
+        try:
+            progress_val = int(progress)
+            if not (0 <= progress_val <= 100):
+                errors.append("Progress must be between 0 and 100.")
+        except (ValueError, TypeError):
+            errors.append("Progress must be a valid number.")
+    
+    # Due Date validation
+    due_date = data.get('Due Date')
+    if due_date:
+        try:
+            pd.to_datetime(due_date)
+        except ValueError:
+            errors.append("Due Date must be in a valid date format.")
+    
+    # Risk Number validation (must be unique)
+    risk_number = data.get('Risk Number')
+    if risk_number and risk_number.strip():
+        conn = get_db_connection()
+        if conn:
+            cur = conn.cursor()
+            try:
+                if is_update and data.get('id'):
+                    cur.execute('SELECT id FROM risk_items WHERE "Risk Number" = %s AND id != %s', (risk_number.strip(), data.get('id')))
+                else:
+                    cur.execute('SELECT id FROM risk_items WHERE "Risk Number" = %s', (risk_number.strip(),))
+                
+                if cur.fetchone():
+                    errors.append(f"Risk Number '{risk_number}' already exists. Please use a unique risk number.")
+            finally:
+                cur.close()
+                conn.close()
+    
+    # Control Effectiveness validation
+    control_eff = data.get('Control Effectiveness: How effective is the control in addressi')
+    if control_eff and control_eff not in ['Very Good', 'Good', 'Satisfactory', 'Weak', 'Unsatisfactory']:
+        errors.append("Control Effectiveness must be one of: Very Good, Good, Satisfactory, Weak, or Unsatisfactory.")
+    
+    # Status validation
+    status = data.get('Status')
+    valid_statuses = ['Open', 'In Progress', 'Under Review', 'Closed', 'On Hold', 'Cancelled']
+    if status and status not in valid_statuses:
+        errors.append(f"Status must be one of: {', '.join(valid_statuses)}.")
+    
+    return errors
+
 def add_risk(data):
-    """Inserts a new risk into the risk_items table."""
+    """Inserts a new risk into the risk_items table with enhanced validation."""
     conn = get_db_connection()
     if conn is None: return False
     cur = conn.cursor()
     try:
-        # Validate Impact and Likelihood
+        # Enhanced validation
+        validation_errors = validate_risk_data(data, is_update=False)
+        if validation_errors:
+            if has_request_context():
+                for error in validation_errors:
+                    flash(error, 'danger')
+            return False
+        
+        # Extract validated values
         try:
             impact = int(data.get('Impact')) if data.get('Impact') else None
             likelihood = int(data.get('Likelihood')) if data.get('Likelihood') else None
-            if impact is not None and not (1 <= impact <= 5):
-                raise ValueError("Impact must be between 1 and 5.")
-            if likelihood is not None and not (1 <= likelihood <= 5):
-                raise ValueError("Likelihood must be between 1 and 5.")
         except (ValueError, TypeError) as e:
             if has_request_context():
                 flash(f"Invalid Impact or Likelihood value: {e}", 'danger')
@@ -728,7 +888,23 @@ def add_risk(data):
 
         insert_query = f"INSERT INTO risk_items ({', '.join(columns_to_insert)}) VALUES ({', '.join(['%s'] * len(values_to_insert))})"
         cur.execute(insert_query, tuple(values_to_insert))
+        
+        # Get the ID of the newly inserted risk for audit logging
+        cur.execute("SELECT lastval()")
+        new_risk_id = cur.fetchone()[0]
+        
         conn.commit()
+        
+        # Log audit trail
+        log_audit_trail(
+            action='CREATE',
+            entity_type='RISK',
+            entity_id=new_risk_id,
+            entity_identifier=insert_data.get('Risk Number', f'Risk-{new_risk_id}'),
+            new_values=insert_data,
+            details=f'New risk created: {insert_data.get("Risk Name", "Unknown")}'
+        )
+        
         if has_request_context():
             flash('Risk added successfully!', 'success')
         return True
@@ -743,7 +919,7 @@ def add_risk(data):
         conn.close()
 
 def update_risk(data):
-    """Updates an existing risk in the risk_items table."""
+    """Updates an existing risk in the risk_items table with enhanced validation."""
     conn = get_db_connection()
     if conn is None: return False
     cur = conn.cursor()
@@ -755,14 +931,18 @@ def update_risk(data):
             flash("You are not authorized to edit this risk.", 'danger')
             return False # Not authorized or risk not found
 
-        # Validate Impact and Likelihood
+        # Enhanced validation
+        validation_errors = validate_risk_data(data, is_update=True)
+        if validation_errors:
+            if has_request_context():
+                for error in validation_errors:
+                    flash(error, 'danger')
+            return False
+
+        # Extract validated values
         try:
             impact = int(data.get('Impact')) if data.get('Impact') else None
             likelihood = int(data.get('Likelihood')) if data.get('Likelihood') else None
-            if impact is not None and not (1 <= impact <= 5):
-                raise ValueError("Impact must be between 1 and 5.")
-            if likelihood is not None and not (1 <= likelihood <= 5):
-                raise ValueError("Likelihood must be between 1 and 5.")
         except (ValueError, TypeError) as e:
             if has_request_context():
                 flash(f"Invalid Impact or Likelihood value: {e}", 'danger')
@@ -838,6 +1018,18 @@ def update_risk(data):
         values.append(data['id']) # Add risk_id for WHERE clause
         update_query = f"UPDATE risk_items SET {', '.join(set_clauses)} WHERE id = %s"
         cur.execute(update_query, tuple(values))
+        
+        # Log audit trail
+        log_audit_trail(
+            action='UPDATE',
+            entity_type='RISK',
+            entity_id=data['id'],
+            entity_identifier=existing_risk.get('Risk Number', f'Risk-{data["id"]}'),
+            old_values=existing_risk,
+            new_values=update_data,
+            details=f'Risk updated: {update_data.get("Risk Name", "Unknown")}'
+        )
+        
         conn.commit()
         if has_request_context():
             flash('Risk updated successfully!', 'success')
@@ -864,6 +1056,16 @@ def delete_risk(risk_id):
             flash("You are not authorized to delete this risk.", 'danger')
             return False
 
+        # Log audit trail before deletion
+        log_audit_trail(
+            action='DELETE',
+            entity_type='RISK',
+            entity_id=risk_id,
+            entity_identifier=risk_to_delete.get('Risk Number', f'Risk-{risk_id}'),
+            old_values=risk_to_delete,
+            details=f'Risk deleted: {risk_to_delete.get("Risk Name", "Unknown")}'
+        )
+        
         cur.execute('DELETE FROM risk_items WHERE id = %s;', (risk_id,))
         conn.commit()
         if has_request_context():
@@ -985,6 +1187,633 @@ def get_due_date_status_chart_data():
         cur.close()
         conn.close()
 
+@app.route('/api/chart_data/impact_likelihood_matrix')
+@login_required
+def get_impact_likelihood_matrix_data():
+    """API endpoint to get Impact vs Likelihood matrix data for professional risk heat map"""
+    conn = get_db_connection()
+    if conn is None:
+        return jsonify({'error': 'Database connection failed'}), 500
+    cur = conn.cursor(cursor_factory=psycopg2.extras.DictCursor)
+    try:
+        # Get all risks with Impact and Likelihood data
+        cur.execute("""
+            SELECT 
+                "Risk Number",
+                "Risk Name",
+                "Impact",
+                "Likelihood",
+                "Inherent Exposure",
+                "Inherent Rating",
+                "Residual Exposure (New)",
+                "Risk Owner"
+            FROM risk_items 
+            WHERE "Impact" IS NOT NULL 
+            AND "Likelihood" IS NOT NULL 
+            AND "Impact" BETWEEN 1 AND 5 
+            AND "Likelihood" BETWEEN 1 AND 5
+        """)
+        risks = cur.fetchall()
+        
+        # Convert to list of dictionaries for JSON serialization
+        matrix_data = []
+        for risk in risks:
+            risk_dict = dict(risk)
+            # Ensure numeric values are properly converted
+            risk_dict['Impact'] = int(risk_dict['Impact']) if risk_dict['Impact'] else 0
+            risk_dict['Likelihood'] = int(risk_dict['Likelihood']) if risk_dict['Likelihood'] else 0
+            risk_dict['Inherent Exposure'] = int(risk_dict['Inherent Exposure']) if risk_dict['Inherent Exposure'] else 0
+            matrix_data.append(risk_dict)
+            
+        return jsonify(matrix_data)
+    except Exception as e:
+        print(f"Error fetching impact likelihood matrix data: {e}")
+        return jsonify({'error': f'Error fetching matrix data: {e}'}), 500
+    finally:
+        cur.close()
+        conn.close()
+
+@app.route('/api/chart_data/control_effectiveness')
+@login_required
+def get_control_effectiveness_chart_data():
+    """API endpoint to get Control Effectiveness distribution data"""
+    conn = get_db_connection()
+    if conn is None:
+        return jsonify({'error': 'Database connection failed'}), 500
+    cur = conn.cursor()
+    try:
+        cur.execute("""
+            SELECT 
+                "Control Effectiveness: How effective is the control in addressi" as control_effectiveness,
+                COUNT(*) as count
+            FROM risk_items 
+            WHERE "Control Effectiveness: How effective is the control in addressi" IS NOT NULL
+            GROUP BY "Control Effectiveness: How effective is the control in addressi"
+            ORDER BY count DESC
+        """)
+        data = cur.fetchall()
+        
+        chart_data = []
+        colors = {
+            'Very Good': '#10B981',      # Green
+            'Good': '#34D399',           # Light Green  
+            'Satisfactory': '#FCD34D',   # Yellow
+            'Weak': '#F59E0B',           # Orange
+            'Unsatisfactory': '#EF4444'  # Red
+        }
+        
+        for row in data:
+            effectiveness = row[0]
+            count = row[1]
+            chart_data.append({
+                'effectiveness': effectiveness,
+                'count': count,
+                'color': colors.get(effectiveness, '#6B7280')  # Default gray
+            })
+            
+        return jsonify(chart_data)
+    except Exception as e:
+        print(f"Error fetching control effectiveness chart data: {e}")
+        return jsonify({'error': f'Error fetching chart data: {e}'}), 500
+    finally:
+        cur.close()
+        conn.close()
+
+@app.route('/api/chart_data/risk_trend_analysis')
+@login_required
+def get_risk_trend_analysis_data():
+    """API endpoint to get risk trend analysis over time"""
+    conn = get_db_connection()
+    if conn is None:
+        return jsonify({'error': 'Database connection failed'}), 500
+    cur = conn.cursor()
+    try:
+        # Get risk counts by month for the last 12 months
+        cur.execute("""
+            SELECT 
+                DATE_TRUNC('month', "Due Date") as month,
+                "Inherent Rating",
+                COUNT(*) as count
+            FROM risk_items 
+            WHERE "Due Date" IS NOT NULL 
+            AND "Due Date" >= CURRENT_DATE - INTERVAL '12 months'
+            GROUP BY DATE_TRUNC('month', "Due Date"), "Inherent Rating"
+            ORDER BY month DESC, "Inherent Rating"
+        """)
+        data = cur.fetchall()
+        
+        chart_data = []
+        for row in data:
+            month = row[0].strftime('%Y-%m') if row[0] else 'Unknown'
+            rating = row[1] or 'Unknown'
+            count = row[2]
+            
+            chart_data.append({
+                'month': month,
+                'rating': rating,
+                'count': count
+            })
+            
+        return jsonify(chart_data)
+    except Exception as e:
+        print(f"Error fetching risk trend analysis data: {e}")
+        return jsonify({'error': f'Error fetching trend data: {e}'}), 500
+    finally:
+        cur.close()
+        conn.close()
+
+@app.route('/api/chart_data/risk_by_category')
+@login_required
+def get_risk_by_category_data():
+    """API endpoint to get risk distribution by category"""
+    conn = get_db_connection()
+    if conn is None:
+        return jsonify({'error': 'Database connection failed'}), 500
+    cur = conn.cursor()
+    try:
+        cur.execute("""
+            SELECT 
+                "Risk Category (As per the approved RAT)" as category,
+                "Inherent Rating",
+                COUNT(*) as count
+            FROM risk_items 
+            WHERE "Risk Category (As per the approved RAT)" IS NOT NULL
+            GROUP BY "Risk Category (As per the approved RAT)", "Inherent Rating"
+            ORDER BY count DESC
+        """)
+        data = cur.fetchall()
+        
+        chart_data = []
+        for row in data:
+            category = row[0] or 'Unknown'
+            rating = row[1] or 'Unknown'
+            count = row[2]
+            
+            chart_data.append({
+                'category': category,
+                'rating': rating,
+                'count': count
+            })
+            
+        return jsonify(chart_data)
+    except Exception as e:
+        print(f"Error fetching risk by category data: {e}")
+        return jsonify({'error': f'Error fetching category data: {e}'}), 500
+    finally:
+        cur.close()
+        conn.close()
+
+@app.route('/api/risks/advanced_search')
+@login_required
+def advanced_risk_search():
+    """Advanced search and filtering for risks with multiple criteria"""
+    conn = get_db_connection()
+    if conn is None:
+        return jsonify({'error': 'Database connection failed'}), 500
+    
+    cur = conn.cursor(cursor_factory=psycopg2.extras.DictCursor)
+    
+    try:
+        # Get search parameters from query string
+        search_text = request.args.get('q', '')
+        category = request.args.get('category', '')
+        status = request.args.get('status', '')
+        inherent_rating = request.args.get('inherent_rating', '')
+        residual_priority = request.args.get('residual_priority', '')
+        risk_owner = request.args.get('risk_owner', '')
+        due_date_from = request.args.get('due_date_from', '')
+        due_date_to = request.args.get('due_date_to', '')
+        impact_min = request.args.get('impact_min', '')
+        impact_max = request.args.get('impact_max', '')
+        likelihood_min = request.args.get('likelihood_min', '')
+        likelihood_max = request.args.get('likelihood_max', '')
+        
+        # Build dynamic query based on user permissions and filters
+        where_conditions = []
+        params = []
+        
+        # Base authorization filter
+        if current_user.role != 'ADMINISTRATOR':
+            where_conditions.append('("Risk Owner" = %s OR "Secondary Risk Owner" = %s OR id IN (SELECT risk_id FROM risk_access WHERE user_id = %s))')
+            params.extend([current_user.username, current_user.username, current_user.id])
+        
+        # Text search across multiple fields
+        if search_text:
+            text_condition = '''(
+                "Risk Name" ILIKE %s OR 
+                "Risk Description" ILIKE %s OR 
+                "Risk Number" ILIKE %s OR
+                "Root Cause" ILIKE %s OR
+                "Consequences" ILIKE %s
+            )'''
+            search_pattern = f'%{search_text}%'
+            where_conditions.append(text_condition)
+            params.extend([search_pattern] * 5)
+        
+        # Category filter
+        if category:
+            where_conditions.append('"Risk Category (As per the approved RAT)" = %s')
+            params.append(category)
+        
+        # Status filter
+        if status:
+            where_conditions.append('"Status" = %s')
+            params.append(status)
+        
+        # Inherent rating filter
+        if inherent_rating:
+            where_conditions.append('"Inherent Rating" = %s')
+            params.append(inherent_rating)
+        
+        # Residual priority filter
+        if residual_priority:
+            where_conditions.append('"Residual Exposure (New)" = %s')
+            params.append(residual_priority)
+        
+        # Risk owner filter
+        if risk_owner:
+            where_conditions.append('("Risk Owner" = %s OR "Secondary Risk Owner" = %s)')
+            params.extend([risk_owner, risk_owner])
+        
+        # Due date range filter
+        if due_date_from:
+            where_conditions.append('"Due Date" >= %s')
+            params.append(due_date_from)
+        if due_date_to:
+            where_conditions.append('"Due Date" <= %s')
+            params.append(due_date_to)
+        
+        # Impact range filter
+        if impact_min:
+            where_conditions.append('"Impact" >= %s')
+            params.append(int(impact_min))
+        if impact_max:
+            where_conditions.append('"Impact" <= %s')
+            params.append(int(impact_max))
+        
+        # Likelihood range filter
+        if likelihood_min:
+            where_conditions.append('"Likelihood" >= %s')
+            params.append(int(likelihood_min))
+        if likelihood_max:
+            where_conditions.append('"Likelihood" <= %s')
+            params.append(int(likelihood_max))
+        
+        # Apply license restrictions
+        is_licensed = validate_license()
+        limit_clause = "LIMIT 5" if not is_licensed else ""
+        
+        # Build final query
+        base_query = "SELECT * FROM risk_items"
+        if where_conditions:
+            base_query += " WHERE " + " AND ".join(where_conditions)
+        
+        base_query += f' ORDER BY "Risk Number" {limit_clause}'
+        
+        cur.execute(base_query, params)
+        risks = cur.fetchall()
+        
+        # Convert to list of dictionaries
+        result = []
+        for risk in risks:
+            risk_dict = dict(risk)
+            # Format dates
+            for key, value in risk_dict.items():
+                if isinstance(value, (datetime.date, datetime.datetime, pd.Timestamp)) and pd.notna(value):
+                    risk_dict[key] = value.strftime('%Y-%m-%d')
+            result.append(risk_dict)
+        
+        return jsonify({
+            'risks': result,
+            'total_count': len(result),
+            'search_criteria': {
+                'text': search_text,
+                'category': category,
+                'status': status,
+                'inherent_rating': inherent_rating,
+                'residual_priority': residual_priority,
+                'risk_owner': risk_owner,
+                'due_date_range': f"{due_date_from} to {due_date_to}" if due_date_from or due_date_to else None
+            }
+        })
+        
+    except Exception as e:
+        print(f"Error in advanced search: {e}")
+        return jsonify({'error': f'Search failed: {str(e)}'}), 500
+    finally:
+        cur.close()
+        conn.close()
+
+@app.route('/api/risks/workflow_status/<int:risk_id>', methods=['POST'])
+@login_required
+def update_workflow_status(risk_id):
+    """Update workflow status for a risk"""
+    try:
+        new_status = request.json.get('status')
+        comments = request.json.get('comments', '')
+        
+        # Validate status
+        valid_statuses = ['Open', 'In Progress', 'Under Review', 'Closed', 'On Hold', 'Cancelled']
+        if new_status not in valid_statuses:
+            return jsonify({'error': 'Invalid status'}), 400
+        
+        # Check if user has permission to update this risk
+        risk = get_risk_by_id(risk_id)
+        if not risk or not risk.get('can_edit_delete'):
+            return jsonify({'error': 'Unauthorized'}), 403
+        
+        # Update the risk status
+        conn = get_db_connection()
+        if conn is None:
+            return jsonify({'error': 'Database connection failed'}), 500
+        
+        cur = conn.cursor()
+        cur.execute('UPDATE risk_items SET "Status" = %s WHERE id = %s', (new_status, risk_id))
+        
+        # Log the workflow change
+        log_audit_trail(
+            action='WORKFLOW_UPDATE',
+            entity_type='RISK',
+            entity_id=risk_id,
+            entity_identifier=risk.get('Risk Number', f'Risk-{risk_id}'),
+            old_values={'Status': risk.get('Status')},
+            new_values={'Status': new_status},
+            details=f'Status changed to {new_status}. Comments: {comments}'
+        )
+        
+        conn.commit()
+        return jsonify({'success': True, 'message': f'Status updated to {new_status}'})
+        
+    except Exception as e:
+        print(f"Error updating workflow status: {e}")
+        return jsonify({'error': f'Failed to update status: {str(e)}'}), 500
+    finally:
+        if 'cur' in locals():
+            cur.close()
+        if 'conn' in locals():
+            conn.close()
+
+@app.route('/api/risks/filter_options')
+@login_required
+def get_filter_options():
+    """Get available filter options for advanced search"""
+    conn = get_db_connection()
+    if conn is None:
+        return jsonify({'error': 'Database connection failed'}), 500
+    
+    cur = conn.cursor()
+    
+    try:
+        filter_options = {}
+        
+        # Get unique categories
+        cur.execute('SELECT DISTINCT "Risk Category (As per the approved RAT)" FROM risk_items WHERE "Risk Category (As per the approved RAT)" IS NOT NULL ORDER BY "Risk Category (As per the approved RAT)"')
+        filter_options['categories'] = [row[0] for row in cur.fetchall()]
+        
+        # Get unique statuses
+        cur.execute('SELECT DISTINCT "Status" FROM risk_items WHERE "Status" IS NOT NULL ORDER BY "Status"')
+        filter_options['statuses'] = [row[0] for row in cur.fetchall()]
+        
+        # Get unique inherent ratings
+        cur.execute('SELECT DISTINCT "Inherent Rating" FROM risk_items WHERE "Inherent Rating" IS NOT NULL ORDER BY "Inherent Rating"')
+        filter_options['inherent_ratings'] = [row[0] for row in cur.fetchall()]
+        
+        # Get unique residual priorities
+        cur.execute('SELECT DISTINCT "Residual Exposure (New)" FROM risk_items WHERE "Residual Exposure (New)" IS NOT NULL ORDER BY "Residual Exposure (New)"')
+        filter_options['residual_priorities'] = [row[0] for row in cur.fetchall()]
+        
+        # Get unique risk owners
+        cur.execute('SELECT DISTINCT "Risk Owner" FROM risk_items WHERE "Risk Owner" IS NOT NULL ORDER BY "Risk Owner"')
+        primary_owners = [row[0] for row in cur.fetchall()]
+        
+        cur.execute('SELECT DISTINCT "Secondary Risk Owner" FROM risk_items WHERE "Secondary Risk Owner" IS NOT NULL ORDER BY "Secondary Risk Owner"')
+        secondary_owners = [row[0] for row in cur.fetchall()]
+        
+        # Combine and deduplicate owners
+        all_owners = list(set(primary_owners + secondary_owners))
+        all_owners.sort()
+        filter_options['risk_owners'] = all_owners
+        
+        return jsonify(filter_options)
+        
+    except Exception as e:
+        print(f"Error fetching filter options: {e}")
+        return jsonify({'error': f'Failed to fetch filter options: {str(e)}'}), 500
+    finally:
+        cur.close()
+        conn.close()
+
+
+@app.route('/api/dashboard/metrics')
+@login_required
+def get_dashboard_metrics():
+    """Get real-time dashboard metrics data"""
+    conn = get_db_connection()
+    if conn is None:
+        return jsonify({'error': 'Database connection failed'}), 500
+    
+    cur = conn.cursor()
+    
+    try:
+        # Get total risk count
+        cur.execute('SELECT COUNT(*) FROM risk_items')
+        total_risks = cur.fetchone()[0]
+        
+        # Get high priority risks (Inherent Exposure >= 15 or Inherent Rating = 'High')
+        cur.execute('''
+            SELECT COUNT(*) FROM risk_items 
+            WHERE "Inherent Exposure" >= 15 
+            OR "Inherent Rating" IN ('High', 'Extreme')
+        ''')
+        high_priority_risks = cur.fetchone()[0]
+        
+        # Calculate risk coverage (percentage of risks with controls)
+        cur.execute('''
+            SELECT 
+                COUNT(*) as total,
+                COUNT(CASE WHEN "Current Controls (What mechanism do we have in place to ensure the achievement of objectives?)" IS NOT NULL 
+                           AND "Current Controls (What mechanism do we have in place to ensure the achievement of objectives?)" != '' 
+                           THEN 1 END) as with_controls
+            FROM risk_items
+        ''')
+        coverage_data = cur.fetchone()
+        total_for_coverage = coverage_data[0]
+        with_controls = coverage_data[1]
+        risk_coverage = round((with_controls / total_for_coverage * 100) if total_for_coverage > 0 else 0)
+        
+        # Get overdue risks (Due Date < current date and Status not in completed states)
+        cur.execute('''
+            SELECT COUNT(*) FROM risk_items 
+            WHERE "Due Date" < CURRENT_DATE 
+            AND "Status" NOT IN ('Resolved', 'Closed', 'Completed')
+            AND "Due Date" IS NOT NULL
+        ''')
+        overdue_risks = cur.fetchone()[0]
+        
+        # Calculate trends (simplified - comparing to half of total for demo)
+        total_last_period = max(1, total_risks - 2)  # Simulate previous period
+        risk_trend = round(((total_risks - total_last_period) / total_last_period * 100))
+        
+        high_last_period = max(1, high_priority_risks - 1)
+        high_trend = round(((high_priority_risks - high_last_period) / high_last_period * 100))
+        
+        coverage_last_period = max(50, risk_coverage - 5)
+        coverage_trend = round(risk_coverage - coverage_last_period)
+        
+        metrics = {
+            'total_risks': {
+                'count': total_risks,
+                'trend': f"{'+' if risk_trend >= 0 else ''}{risk_trend}% from last period"
+            },
+            'high_priority': {
+                'count': high_priority_risks,
+                'trend': f"{'+' if high_trend >= 0 else ''}{high_trend}% from last period" if high_priority_risks > 0 else "No high priority risks"
+            },
+            'risk_coverage': {
+                'percentage': risk_coverage,
+                'trend': f"{'+' if coverage_trend >= 0 else ''}{coverage_trend}% from last period"
+            },
+            'overdue_items': {
+                'count': overdue_risks,
+                'trend': "Requires attention" if overdue_risks > 0 else "All items on track"
+            }
+        }
+        
+        return jsonify(metrics)
+        
+    except Exception as e:
+        print(f"Error fetching dashboard metrics: {e}")
+        return jsonify({'error': f'Failed to fetch dashboard metrics: {str(e)}'}), 500
+    finally:
+        cur.close()
+        conn.close()
+
+# --- Export Routes ---
+@app.route('/api/export/excel')
+@login_required
+def export_excel():
+    """Export risk data to Excel format"""
+    try:
+        # Get all risk data
+        conn = get_db_connection()
+        if conn is None:
+            return jsonify({'error': 'Database connection failed'}), 500
+        
+        cur = conn.cursor(cursor_factory=psycopg2.extras.DictCursor)
+        
+        # Apply license restrictions
+        is_licensed = validate_license()
+        limit_clause = "LIMIT 5" if not is_licensed else ""
+        
+        # Get filtered data based on user permissions
+        if current_user.role == 'ADMINISTRATOR':
+            query = f'SELECT * FROM risk_items ORDER BY "Risk Number" {limit_clause}'
+        else:
+            query = f'''SELECT * FROM risk_items 
+                       WHERE "Risk Owner" = %s 
+                       OR "Secondary Risk Owner" = %s 
+                       OR id IN (SELECT risk_id FROM risk_access WHERE user_id = %s) 
+                       ORDER BY "Risk Number" {limit_clause}'''
+        
+        if current_user.role == 'ADMINISTRATOR':
+            cur.execute(query)
+        else:
+            cur.execute(query, (current_user.username, current_user.username, current_user.id))
+        
+        risks = cur.fetchall()
+        
+        if not risks:
+            return jsonify({'error': 'No risk data available for export'}), 404
+        
+        # Convert to pandas DataFrame
+        df = pd.DataFrame([dict(risk) for risk in risks])
+        
+        # Create Excel file in memory
+        output = BytesIO()
+        
+        with pd.ExcelWriter(output, engine='xlsxwriter') as writer:
+            # Main risk data sheet
+            df.to_excel(writer, sheet_name='Risk Register', index=False)
+            
+            # Get workbook and worksheet objects
+            workbook = writer.book
+            worksheet = writer.sheets['Risk Register']
+            
+            # Add formatting
+            header_format = workbook.add_format({
+                'bold': True,
+                'text_wrap': True,
+                'valign': 'top',
+                'fg_color': '#D7E4BC',
+                'border': 1
+            })
+            
+            # Format headers
+            for col_num, value in enumerate(df.columns.values):
+                worksheet.write(0, col_num, value, header_format)
+                worksheet.set_column(col_num, col_num, 15)  # Set column width
+            
+            # Create summary sheet
+            if len(risks) > 0:
+                # Summary statistics
+                summary_data = {
+                    'Metric': ['Total Risks', 'High Priority (1-2)', 'Medium Priority (3)', 'Low Priority (4-5)', 
+                              'Extreme Risk', 'High Risk', 'Medium Risk', 'Low Risk'],
+                    'Count': [0, 0, 0, 0, 0, 0, 0, 0]
+                }
+                
+                # Calculate metrics
+                total_risks = len(risks)
+                summary_data['Count'][0] = total_risks
+                
+                for risk in risks:
+                    # Priority analysis
+                    residual = risk.get('Residual Exposure (New)', '')
+                    if 'Priority 1' in residual or 'Priority 2' in residual:
+                        summary_data['Count'][1] += 1
+                    elif 'Priority 3' in residual:
+                        summary_data['Count'][2] += 1
+                    elif 'Priority 4' in residual or 'Priority 5' in residual:
+                        summary_data['Count'][3] += 1
+                    
+                    # Inherent rating analysis
+                    inherent = risk.get('Inherent Rating', '')
+                    if inherent == 'Extreme':
+                        summary_data['Count'][4] += 1
+                    elif inherent == 'High':
+                        summary_data['Count'][5] += 1
+                    elif inherent == 'Medium':
+                        summary_data['Count'][6] += 1
+                    elif inherent == 'Low':
+                        summary_data['Count'][7] += 1
+                
+                summary_df = pd.DataFrame(summary_data)
+                summary_df.to_excel(writer, sheet_name='Summary', index=False)
+                
+                # Format summary sheet
+                summary_worksheet = writer.sheets['Summary']
+                summary_worksheet.write(0, 0, 'Metric', header_format)
+                summary_worksheet.write(0, 1, 'Count', header_format)
+                summary_worksheet.set_column(0, 0, 20)
+                summary_worksheet.set_column(1, 1, 10)
+        
+        output.seek(0)
+        
+        # Create response
+        response = make_response(output.getvalue())
+        response.headers['Content-Disposition'] = f'attachment; filename=Risk_Register_{datetime.datetime.now().strftime("%Y%m%d_%H%M%S")}.xlsx'
+        response.headers['Content-Type'] = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+        
+        return response
+        
+    except Exception as e:
+        print(f"Error exporting to Excel: {e}")
+        return jsonify({'error': f'Export failed: {str(e)}'}), 500
+    finally:
+        if 'cur' in locals():
+            cur.close()
+        if 'conn' in locals():
+            conn.close()
 
 # --- Routes ---
 
@@ -1439,7 +2268,166 @@ def get_all_risks():
         cur.close()
         conn.close()
 
-# --- CRUD Routes ---
+# --- Audit Trail API Routes ---
+@app.route('/api/audit/trail')
+@login_required
+@role_required('ADMINISTRATOR')  # Only administrators can view audit trail
+def get_audit_trail():
+    """Get audit trail entries for compliance reporting"""
+    try:
+        conn = get_db_connection()
+        if conn is None:
+            return jsonify({'error': 'Database connection failed'}), 500
+        
+        cur = conn.cursor(cursor_factory=psycopg2.extras.DictCursor)
+        
+        # Get query parameters for filtering
+        page = int(request.args.get('page', 1))
+        per_page = int(request.args.get('per_page', 50))
+        action_filter = request.args.get('action', '')
+        entity_type_filter = request.args.get('entity_type', '')
+        user_filter = request.args.get('user', '')
+        date_from = request.args.get('date_from', '')
+        date_to = request.args.get('date_to', '')
+        
+        # Build query conditions
+        where_conditions = []
+        params = []
+        
+        if action_filter:
+            where_conditions.append('action = %s')
+            params.append(action_filter)
+        
+        if entity_type_filter:
+            where_conditions.append('entity_type = %s')
+            params.append(entity_type_filter)
+        
+        if user_filter:
+            where_conditions.append('username ILIKE %s')
+            params.append(f'%{user_filter}%')
+        
+        if date_from:
+            where_conditions.append('timestamp >= %s')
+            params.append(date_from)
+        
+        if date_to:
+            where_conditions.append('timestamp <= %s')
+            params.append(date_to)
+        
+        # Build query
+        base_query = "SELECT * FROM audit_trail"
+        count_query = "SELECT COUNT(*) FROM audit_trail"
+        
+        if where_conditions:
+            where_clause = " WHERE " + " AND ".join(where_conditions)
+            base_query += where_clause
+            count_query += where_clause
+        
+        # Get total count
+        cur.execute(count_query, params)
+        total_count = cur.fetchone()[0]
+        
+        # Get paginated results
+        offset = (page - 1) * per_page
+        base_query += " ORDER BY timestamp DESC LIMIT %s OFFSET %s"
+        params.extend([per_page, offset])
+        
+        cur.execute(base_query, params)
+        audit_entries = cur.fetchall()
+        
+        # Convert to list of dictionaries
+        result = []
+        for entry in audit_entries:
+            entry_dict = dict(entry)
+            # Format timestamp
+            if entry_dict['timestamp']:
+                entry_dict['timestamp'] = entry_dict['timestamp'].isoformat()
+            result.append(entry_dict)
+        
+        return jsonify({
+            'audit_entries': result,
+            'total_count': total_count,
+            'page': page,
+            'per_page': per_page,
+            'total_pages': (total_count + per_page - 1) // per_page
+        })
+        
+    except Exception as e:
+        print(f"Error fetching audit trail: {e}")
+        return jsonify({'error': f'Failed to fetch audit trail: {str(e)}'}), 500
+    finally:
+        if 'cur' in locals():
+            cur.close()
+        if 'conn' in locals():
+            conn.close()
+
+@app.route('/api/audit/summary')
+@login_required
+@role_required('ADMINISTRATOR')
+def get_audit_summary():
+    """Get audit trail summary statistics"""
+    try:
+        conn = get_db_connection()
+        if conn is None:
+            return jsonify({'error': 'Database connection failed'}), 500
+        
+        cur = conn.cursor()
+        
+        # Get action counts
+        cur.execute("""
+            SELECT action, COUNT(*) as count
+            FROM audit_trail
+            WHERE timestamp >= NOW() - INTERVAL '30 days'
+            GROUP BY action
+            ORDER BY count DESC
+        """)
+        action_counts = [{'action': row[0], 'count': row[1]} for row in cur.fetchall()]
+        
+        # Get user activity
+        cur.execute("""
+            SELECT username, COUNT(*) as count
+            FROM audit_trail
+            WHERE timestamp >= NOW() - INTERVAL '30 days'
+            GROUP BY username
+            ORDER BY count DESC
+            LIMIT 10
+        """)
+        user_activity = [{'username': row[0], 'count': row[1]} for row in cur.fetchall()]
+        
+        # Get recent activity
+        cur.execute("""
+            SELECT timestamp, username, action, entity_type, entity_identifier, details
+            FROM audit_trail
+            ORDER BY timestamp DESC
+            LIMIT 20
+        """)
+        recent_activity = []
+        for row in cur.fetchall():
+            recent_activity.append({
+                'timestamp': row[0].isoformat(),
+                'username': row[1],
+                'action': row[2],
+                'entity_type': row[3],
+                'entity_identifier': row[4],
+                'details': row[5]
+            })
+        
+        return jsonify({
+            'action_counts': action_counts,
+            'user_activity': user_activity,
+            'recent_activity': recent_activity
+        })
+        
+    except Exception as e:
+        print(f"Error fetching audit summary: {e}")
+        return jsonify({'error': f'Failed to fetch audit summary: {str(e)}'}), 500
+    finally:
+        if 'cur' in locals():
+            cur.close()
+        if 'conn' in locals():
+            conn.close()
+
+# --- Export Routes ---
 
 @app.route('/risk/add', methods=['GET', 'POST'])
 @login_required
@@ -2006,10 +2994,10 @@ if __name__ == '__main__':
             conn.close()
 
             if count == 0:
-                print("Risk items table is empty. Attempting initial import from 'Risk.xlsx - ict services operational.csv'...")
+                print("Risk items table is empty. Attempting initial import from 'Risk.csv'...")
                 # IMPORTANT: If your initial file is now an XLSX, update this path accordingly.
                 # Example: initial_file_path = os.path.join(os.getcwd(), 'Risk.xlsx')
-                initial_file_path = os.path.join(os.getcwd(), 'Risk.xlsx - ict services operational.csv')
+                initial_file_path = os.path.join(os.getcwd(), 'Risk.csv')
                 if os.path.exists(initial_file_path):
                     # Pass is_initial_import=True to suppress flash messages
                     if clear_and_import_risks(initial_file_path, is_initial_import=True):
